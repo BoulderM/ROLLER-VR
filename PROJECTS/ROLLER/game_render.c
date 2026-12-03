@@ -9,6 +9,7 @@
 #include "sound.h"
 #include "car.h"
 #include "roller.h"    /* g_fMirrorFov */
+#include "menu_render.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -80,6 +81,13 @@ GameRenderer *game_render_create(SDL_GPUDevice *device, SDL_Window *window) {
     return r;
 }
 
+void game_render_set_window(GameRenderer *pRenderer, SDL_Window *pWindow) {
+    if (!pRenderer || pRenderer->gpu)
+        return;
+    pRenderer->window = pWindow;
+    scene_render_set_window(pRenderer->scene, pWindow);
+}
+
 void game_render_destroy(GameRenderer *renderer) {
     if (!renderer)
         return;
@@ -104,13 +112,6 @@ void game_render_set_mode(GameRenderer *renderer, GameRenderMode mode) {
     scene_render_set_use_gpu(renderer->scene, false);
     return;
 #else
-    /* GPU textures are only uploaded when the race/session starts in GPU mode.
-     * If they were skipped (started in SW), switching to GPU mid-session used
-     * to just be blocked outright (would've rendered with an empty atlas).
-     * Instead, lazily upload every already-loaded texture's still-live pixel
-     * data to the GPU atlas now, so the switch can proceed safely. */
-    if (mode == GAME_RENDER_GPU && !scene_render_get_gpu_load_enabled(renderer->scene))
-        scene_render_reload_gpu_textures(renderer->scene);
     /* Defer the actual switch to the next begin_frame so it never fires
      * mid-frame while a GPU command buffer is open. */
     renderer->pendingMode    = mode;
@@ -206,6 +207,32 @@ void game_render_begin_frame(GameRenderer *renderer) {
     renderer->pendingModeSet = false;
     game_render_sw_begin_frame(renderer->sw);
 #else
+    if (!renderer)
+        return;
+    if (renderer->pendingModeSet && renderer->pendingMode == GAME_RENDER_GPU) {
+#if !defined(ROLLER_EDITOR_CORE)
+        if (!renderer->gpu && ROLLEREnsureGPUDevice()) {
+            if (game_render_attach_gpu_device(renderer, ROLLERGetGPUDevice())) {
+                ROLLERApplyGameRenderSettings(renderer);
+                scene_render_set_split_screen(renderer->scene, renderer->splitScreen);
+            }
+            game_render_set_debug_overlay(renderer, ROLLERGetDebugOverlay());
+        }
+#endif
+        if (!renderer->gpu) {
+            SDL_Log("game_render: hardware initialization failed: %s", SDL_GetError());
+            renderer->pendingMode = GAME_RENDER_SOFTWARE;
+            game_render_set_split_screen(renderer, false);
+#if !defined(ROLLER_EDITOR_CORE)
+            /* The checkbox reads the menu's pending mode during races too. */
+            menu_render_set_mode(GetMenuRenderer(), MENU_RENDER_SOFTWARE);
+#endif
+        } else if (!scene_render_get_gpu_load_enabled(renderer->scene)) {
+            /* A software session retained the source pixels; upload them only
+             * after a GPU backend exists and before its first frame. */
+            scene_render_reload_gpu_textures(renderer->scene);
+        }
+    }
     if (renderer->pendingModeSet) {
         /* When switching GPU→SW, cancel any open command buffer before the
          * GPU path is abandoned.  This guards against the edge case where a

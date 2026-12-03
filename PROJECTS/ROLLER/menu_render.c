@@ -1,4 +1,5 @@
 #include "menu_render.h"
+#include "roller.h"
 #include "menu_render_gpu.h"
 #include "menu_render_software.h"
 #include "3d.h"
@@ -93,6 +94,13 @@ MenuRenderer *menu_render_create(SDL_GPUDevice *device, SDL_Window *window) {
     return r;
 }
 
+void menu_render_set_window(MenuRenderer *pRenderer, SDL_Window *pWindow) {
+    if (!pRenderer || pRenderer->gpu)
+        return;
+    pRenderer->window = pWindow;
+    menu_render_sw_set_window(pRenderer->sw, pWindow);
+}
+
 void menu_render_destroy(MenuRenderer *renderer) {
     if (!renderer) return;
 #if !defined(IS_WASM)
@@ -114,8 +122,16 @@ void menu_render_set_mode(MenuRenderer *renderer, MenuRenderMode mode) {
     renderer->pendingMode = MENU_RENDER_SOFTWARE;
     return;
 #else
-    if (mode == MENU_RENDER_GPU && !renderer->gpu)
+#if defined(ROLLER_VR_BUILD)
+    /* --vr-menu draws its menu with a window-less software renderer, and that
+     * renderer's scrbuf picture is what reaches the headset. The VR GPU device
+     * already exists, so ROLLEREnsureGPUDevice() would succeed and
+     * menu_render_begin_frame() would build a GPU menu backend with no window to
+     * take a swapchain format from. HardwareRendering=1 in ROLLER.INI or the TAB
+     * key must not get that far. */
+    if (!renderer->window)
         mode = MENU_RENDER_SOFTWARE;
+#endif
     if (mode == MENU_RENDER_GPU && renderer->pendingMode != MENU_RENDER_GPU) {
         for (int i = 0; i < MENU_RENDER_MAX_SLOTS; i++) {
             if (renderer->cachedBlocks[i])
@@ -169,8 +185,16 @@ void menu_render_begin_frame(MenuRenderer *renderer) {
     renderer->pendingMode = MENU_RENDER_SOFTWARE;
     menu_render_sw_begin_frame(renderer->sw);
 #else
-    if (renderer->pendingMode == MENU_RENDER_GPU && !renderer->gpu)
-        renderer->pendingMode = MENU_RENDER_SOFTWARE;
+    if (renderer->pendingMode == MENU_RENDER_GPU && !renderer->gpu) {
+#if !defined(ROLLER_EDITOR_CORE)
+        if (ROLLEREnsureGPUDevice()) {
+            renderer->device = ROLLERGetGPUDevice();
+            renderer->gpu = menu_render_gpu_create(renderer->device, renderer->window);
+        }
+#endif
+        if (!renderer->gpu)
+            renderer->pendingMode = MENU_RENDER_SOFTWARE;
+    }
 
     if (renderer->pendingMode == MENU_RENDER_GPU)
         menu_render_upload_dirty_gpu_blocks(renderer);

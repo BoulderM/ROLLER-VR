@@ -26,8 +26,8 @@
 #if !defined(IS_WASM) && !defined(ROLLER_EDITOR_CORE)
 #include "net_frontend_lobby.h"
 #endif
-#if defined(IS_WASM)
 #include "present_sdlrenderer.h"
+#if defined(IS_WASM)
 #include "web_default_config.h"
 #include <emscripten/emscripten.h>
 #endif
@@ -162,9 +162,9 @@ bool g_bBrazilianMayte = false;
 bool g_bFreeCamera = false;
 int   g_iTextureFilter   = 0;
 int   g_iAnisotropyLevel = 3;     /* default 16x */
-bool  g_bTrilinear       = false;
+bool  g_bTrilinear       = true;
 bool  g_bDisableMipmaps  = false;
-float g_fLodBias         = 0.0f;
+float g_fLodBias         = -4.0f;
 float g_fRenderScale     = 1.0f;
 int   g_iAntiAliasing    = 0;     /* 0=off, 1=2x, 2=4x, 3=8x */
 bool  g_bVsync           = true;  /* SDL3 default is vsync on */
@@ -198,6 +198,9 @@ bool  g_bChaseLookRightDown = false;
 float g_fChaseLookAccumX    = 0.0f;
 float g_fChaseLookAccumY    = 0.0f;
 bool  g_bKeepWindowSize  = false;
+#if !defined(IS_WASM) && !defined(IS_ANDROID)
+bool  g_bFullscreenOnBoot = false;
+#endif
 int g_iCurrentSong = 0;
 uint64 g_ullTimer150Ms = 0;
 
@@ -310,6 +313,8 @@ static uint64 s_shiftPressedMs = 0;
 static uint64 s_nextPauseFrameMs = 0;
 bool g_bShiftFrozen = false;
 bool g_bShiftFreezeEnabled = false;
+bool g_bShiftTextureIds = false;
+bool g_bMuteWhenMinimized = false;
 int  g_iFpsBackground = 0; /* 0=off, else target fps (15/30/60) */
 
 static void UpdateMouseCursorVisibility(void)
@@ -624,10 +629,15 @@ void UpdateSDLWindow()
 #endif
   if (ROLLERGpuPresentationSuspended()) return;
 
-#if defined(IS_WASM)
-  ROLLERPresentSDLRendererFrame(scrbuf, pal_addr, winw, winh,
+#if !defined(IS_WASM)
+  if (!s_pGPUDevice)
+#endif
+  {
+    ROLLERPresentSDLRendererFrame(scrbuf, pal_addr, winw, winh,
                                 s_pDebugOverlay);
-#else
+    return;
+  }
+#if !defined(IS_WASM)
   // Acquire command buffer
   SDL_GPUCommandBuffer *cmdBuf = SDL_AcquireGPUCommandBuffer(s_pGPUDevice);
   if (!cmdBuf) return;
@@ -709,11 +719,16 @@ void UpdateSDLWindow()
 
 static void PresentDebugOverlayOnly(void)
 {
-#if defined(IS_WASM)
   if (!s_pWindow || !s_pDebugOverlay || ROLLERGpuPresentationSuspended())
     return;
-  ROLLERPresentSDLRendererOverlayOnly(s_pDebugOverlay);
-#else
+#if !defined(IS_WASM)
+  if (!s_pGPUDevice)
+#endif
+  {
+    ROLLERPresentSDLRendererOverlayOnly(s_pDebugOverlay);
+    return;
+  }
+#if !defined(IS_WASM)
   if (!s_pGPUDevice || !s_pWindow || !s_pDebugOverlay)
     return;
   if (ROLLERGpuPresentationSuspended())
@@ -772,7 +787,7 @@ void ROLLERRefreshStartupOverlay()
 
 //-------------------------------------------------------------------------------------------------
 
-void ToggleFullscreen()
+void ToggleFullscreen(void)
 {
 #if defined(IS_ANDROID)
   return;
@@ -917,6 +932,142 @@ static bool SDLCALL ROLLERAndroidLifecycleEvent(void *pUserData,
     SDL_SetAtomicInt(&s_iAndroidResumePending, 1);
   }
   return true;
+}
+#endif
+
+//-------------------------------------------------------------------------------------------------
+
+#if !defined(IS_WASM)
+bool ROLLEREnsureGPUDevice(void)
+{
+  bool bOverlayVisible = debug_overlay_visible(s_pDebugOverlay);
+  bool bWindowClaimed = false;
+
+  if (s_pGPUDevice)
+    return true;
+  if (g_bSnapshotMode || !s_pWindow)
+    return false;
+
+  s_pGPUDevice = SDL_CreateGPUDevice(
+    SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_DXIL,
+    false, NULL);
+  if (!s_pGPUDevice) {
+    SDL_Log("Couldn't create GPU device: %s", SDL_GetError());
+    goto fail;
+  }
+  SDL_Log("GPU driver: %s", SDL_GetGPUDeviceDriver(s_pGPUDevice));
+  SDL_Log("D32_FLOAT depth supported: %d",
+    SDL_GPUTextureSupportsFormat(s_pGPUDevice,
+      SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+      SDL_GPU_TEXTURETYPE_2D,
+      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET));
+
+  debug_overlay_destroy(s_pDebugOverlay);
+  s_pDebugOverlay = NULL;
+  ROLLERPresentSDLRendererShutdown();
+
+  /* Android owns its EGLSurface on SDL_Window, not SDL_Renderer. Destroying
+   * the GLES renderer leaves that surface connected to the native window,
+   * preventing Vulkan from claiming it. Replace the SDL window after shutting
+   * down presentation, before any GPU backend captures its window pointer. */
+  if (SDL_strcmp(SDL_GetCurrentVideoDriver(), "android") == 0 &&
+      (SDL_GetWindowFlags(s_pWindow) & SDL_WINDOW_OPENGL)) {
+    int iWidth, iHeight;
+    SDL_WindowFlags uiFlags = SDL_GetWindowFlags(s_pWindow) &
+        (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_RESIZABLE |
+         SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_BORDERLESS);
+    SDL_GetWindowSize(s_pWindow, &iWidth, &iHeight);
+    SDL_DestroyWindow(s_pWindow);
+    s_pWindow = SDL_CreateWindow("ROLLER", iWidth, iHeight, uiFlags);
+    if (!s_pWindow) {
+      ErrorBoxExit("Couldn't recreate presentation window: %s", SDL_GetError());
+      goto fail;
+    }
+    menu_render_set_window(s_pMenuRenderer, s_pWindow);
+    game_render_set_window(g_pGameRenderer, s_pWindow);
+  }
+
+  if (!SDL_ClaimWindowForGPUDevice(s_pGPUDevice, s_pWindow)) {
+    SDL_Log("Couldn't claim window for GPU device: %s", SDL_GetError());
+    goto fail;
+  }
+
+  bWindowClaimed = true;
+
+  /* Apply vsync immediately after claiming — the present mode is a window-level
+   * setting that covers all GPU rendering (menu, overlay, scene).  The game
+   * renderer's deferred mechanism handles runtime changes but isn't called until
+   * a race begins, leaving menu frames uncapped otherwise.
+   * Vsync-on: MAILBOX (no tearing, lower latency than VSYNC/FIFO) if supported, else VSYNC.
+   * Vsync-off: IMMEDIATE (uncapped, no sync). */
+  {
+    bool supportsMailbox = SDL_WindowSupportsGPUPresentMode(s_pGPUDevice, s_pWindow,
+            SDL_GPU_PRESENTMODE_MAILBOX);
+    SDL_GPUPresentMode mode = g_bVsync
+        ? (supportsMailbox ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC)
+        : SDL_GPU_PRESENTMODE_IMMEDIATE;
+    SDL_SetGPUSwapchainParameters(s_pGPUDevice, s_pWindow,
+        SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
+  }
+
+  // GPU texture for game framebuffer presentation
+  SDL_GPUTextureCreateInfo texInfo = {0};
+  texInfo.type = SDL_GPU_TEXTURETYPE_2D;
+  texInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+  texInfo.width = 640;
+  texInfo.height = 400;
+  texInfo.layer_count_or_depth = 1;
+  texInfo.num_levels = 1;
+  texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+  s_pGameTexture = SDL_CreateGPUTexture(s_pGPUDevice, &texInfo);
+  if (!s_pGameTexture) {
+    SDL_Log("Couldn't create GPU texture: %s", SDL_GetError());
+    goto fail;
+  }
+
+  s_pCRTFilter = crt_filter_create(s_pGPUDevice, s_pWindow);
+  if (!s_pCRTFilter)
+    SDL_Log("crt_filter: failed to create (CRT filter will be unavailable)");
+
+  // Transfer buffer for CPU->GPU framebuffer upload
+  SDL_GPUTransferBufferCreateInfo tbInfo = {0};
+  tbInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+  tbInfo.size = 640 * 400 * 4;
+  s_pTransferBuffer = SDL_CreateGPUTransferBuffer(s_pGPUDevice, &tbInfo);
+  if (!s_pTransferBuffer) {
+    SDL_Log("Couldn't create GPU transfer buffer: %s", SDL_GetError());
+    goto fail;
+  }
+  s_pDebugOverlay = debug_overlay_create(s_pGPUDevice, s_pWindow);
+  debug_overlay_set_visible(s_pDebugOverlay, bOverlayVisible);
+  game_render_set_debug_overlay(g_pGameRenderer, s_pDebugOverlay);
+  return true;
+
+fail:
+  if (s_pGPUDevice) {
+    if (s_pCRTFilter)
+      crt_filter_destroy(s_pCRTFilter);
+    if (s_pTransferBuffer)
+      SDL_ReleaseGPUTransferBuffer(s_pGPUDevice, s_pTransferBuffer);
+    if (s_pGameTexture)
+      SDL_ReleaseGPUTexture(s_pGPUDevice, s_pGameTexture);
+    if (bWindowClaimed)
+      SDL_ReleaseWindowFromGPUDevice(s_pGPUDevice, s_pWindow);
+    SDL_DestroyGPUDevice(s_pGPUDevice);
+  }
+  s_pGPUDevice = NULL;
+  s_pGameTexture = NULL;
+  s_pTransferBuffer = NULL;
+  s_pCRTFilter = NULL;
+  if (!ROLLERPresentSDLRendererGetRenderer()) {
+    if (!ROLLERPresentSDLRendererInit(s_pWindow, g_bVsync))
+      ErrorBoxExit("Couldn't restore SDL_Renderer presentation: %s", SDL_GetError());
+    s_pDebugOverlay = debug_overlay_create(NULL, s_pWindow);
+    debug_overlay_set_visible(s_pDebugOverlay, bOverlayVisible);
+    game_render_set_debug_overlay(g_pGameRenderer, s_pDebugOverlay);
+  }
+  SDL_Log("Hardware rendering unavailable; keeping software rendering");
+  return false;
 }
 #endif
 
@@ -1110,84 +1261,14 @@ int InitSDL(char *whiplash_root, const char *midi_root)
   InitFATDATA(whiplash_root);
 #endif
 
-#if defined(IS_WASM)
   if (!ROLLERPresentSDLRendererInit(s_pWindow, g_bVsync)) {
     ErrorBoxExit("Couldn't create SDL_Renderer presentation: %s", SDL_GetError());
     return 1;
   }
-
   s_pMenuRenderer = menu_render_create(NULL, s_pWindow);
   s_pDebugOverlay = debug_overlay_create(NULL, s_pWindow);
   if (!s_pDebugOverlay)
     SDL_Log("debug_overlay: failed to create SDL_Renderer backend");
-#else
-  s_pGPUDevice = SDL_CreateGPUDevice(
-    SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_DXIL,
-    false, NULL);
-  if (!s_pGPUDevice) {
-    ErrorBoxExit("Couldn't create GPU device: %s", SDL_GetError());
-    return 1;
-  }
-  SDL_Log("GPU driver: %s", SDL_GetGPUDeviceDriver(s_pGPUDevice));
-  SDL_Log("D32_FLOAT depth supported: %d",
-    SDL_GPUTextureSupportsFormat(s_pGPUDevice,
-      SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
-      SDL_GPU_TEXTURETYPE_2D,
-      SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET));
-
-  if (!SDL_ClaimWindowForGPUDevice(s_pGPUDevice, s_pWindow)) {
-    ErrorBoxExit("Couldn't claim window for GPU device: %s", SDL_GetError());
-    return 1;
-  }
-
-  /* Apply vsync immediately after claiming — the present mode is a window-level
-   * setting that covers all GPU rendering (menu, overlay, scene).  The game
-   * renderer's deferred mechanism handles runtime changes but isn't called until
-   * a race begins, leaving menu frames uncapped otherwise.
-   * Vsync-on: MAILBOX (no tearing, lower latency than VSYNC/FIFO) if supported, else VSYNC.
-   * Vsync-off: IMMEDIATE (uncapped, no sync). */
-  {
-    bool supportsMailbox = SDL_WindowSupportsGPUPresentMode(s_pGPUDevice, s_pWindow,
-            SDL_GPU_PRESENTMODE_MAILBOX);
-    SDL_GPUPresentMode mode = g_bVsync
-        ? (supportsMailbox ? SDL_GPU_PRESENTMODE_MAILBOX : SDL_GPU_PRESENTMODE_VSYNC)
-        : SDL_GPU_PRESENTMODE_IMMEDIATE;
-    SDL_SetGPUSwapchainParameters(s_pGPUDevice, s_pWindow,
-        SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode);
-  }
-
-  s_pMenuRenderer = menu_render_create(s_pGPUDevice, s_pWindow);
-  s_pDebugOverlay = debug_overlay_create(s_pGPUDevice, s_pWindow);
-
-  // GPU texture for game framebuffer presentation
-  SDL_GPUTextureCreateInfo texInfo = {0};
-  texInfo.type = SDL_GPU_TEXTURETYPE_2D;
-  texInfo.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-  texInfo.width = 640;
-  texInfo.height = 400;
-  texInfo.layer_count_or_depth = 1;
-  texInfo.num_levels = 1;
-  texInfo.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-  s_pGameTexture = SDL_CreateGPUTexture(s_pGPUDevice, &texInfo);
-  if (!s_pGameTexture) {
-    ErrorBoxExit("Couldn't create GPU texture: %s", SDL_GetError());
-    return 1;
-  }
-
-  s_pCRTFilter = crt_filter_create(s_pGPUDevice, s_pWindow);
-  if (!s_pCRTFilter)
-    SDL_Log("crt_filter: failed to create (CRT filter will be unavailable)");
-
-  // Transfer buffer for CPU->GPU framebuffer upload
-  SDL_GPUTransferBufferCreateInfo tbInfo = {0};
-  tbInfo.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-  tbInfo.size = 640 * 400 * 4;
-  s_pTransferBuffer = SDL_CreateGPUTransferBuffer(s_pGPUDevice, &tbInfo);
-  if (!s_pTransferBuffer) {
-    ErrorBoxExit("Couldn't create GPU transfer buffer: %s", SDL_GetError());
-    return 1;
-  }
-#endif
 
 #if defined(IS_ANDROID)
   if (s_bAndroidDefaultConfigPending) {
@@ -1979,6 +2060,7 @@ void ShutdownSDL()
     s_pGameTexture = NULL;
     s_pTransferBuffer = NULL;
     s_pGPUDevice = NULL;
+    ROLLERPresentSDLRendererShutdown();
     if (s_pWindow)
       SDL_DestroyWindow(s_pWindow);
     s_pWindow = NULL;
@@ -2147,6 +2229,8 @@ void UpdateDebugLoop()
 }
 #endif
 //-------------------------------------------------------------------------------------------------
+
+static void UpdateOutputMute(bool bMuted);
 
 void UpdateSDL()
 {
@@ -2435,6 +2519,7 @@ void UpdateSDL()
     static GameRenderMode s_eRenderModeWas = (GameRenderMode)-1;
 
     if (g_bVsync != s_vsyncWas) {
+      ROLLERPresentSDLRendererSetVSync(g_bVsync);
       s_vsyncWas      = g_bVsync;
       s_targetFrameNs = 0;
       s_nextFrameNs   = 0;
@@ -2514,6 +2599,8 @@ void UpdateSDL()
    * minimized, and the user has selected a limit other than Off. */
   bool bWindowMinimized = s_pWindow &&
       (SDL_GetWindowFlags(s_pWindow) & SDL_WINDOW_MINIMIZED) != 0;
+  /* Mute when minimized: minimizing counts, losing the focus does not. */
+  UpdateOutputMute(g_bMuteWhenMinimized && bWindowMinimized);
   bool bDebugOverlayVisible = debug_overlay_visible(s_pDebugOverlay);
   bool bApplyBgCap = g_iFpsBackground > 0 && !g_bVRMode && /* VR: xrWaitFrame paces */
       (eFrontendCurrentState == eFRONTEND_STATE_PAUSE_OVERLAY ||
@@ -3371,6 +3458,7 @@ void ROLLERPlayTrack(int iTrack)
           float fGain = g_iCDVolume / 255.0f;
 
           SDL_SetAudioStreamGain(g_pCurrentStream, fGain);
+          AudioApplyOutputMute(g_pCurrentStream);
           if (SDL_PutAudioStreamData(g_pCurrentStream, g_pAudioData, g_uiAudioLen)) {
             SDL_ResumeAudioStreamDevice(g_pCurrentStream);
             SDL_Log("Started CD audio track '%s' (%u bytes)",
@@ -3422,6 +3510,9 @@ void ROLLERSetAudioVolume(int iVolume)
   g_iCDVolume = iVolume;
 
   if (g_bUsingRealCD) {
+    // A real disc has no stream to mute, so the mute goes into the drive's volume
+    if (AudioOutputMuted())
+      iVolume = 0;
 #ifdef IS_WINDOWS
     if (g_wDeviceID != 0) {
         // Method 1: Using MCI
@@ -3464,6 +3555,19 @@ void ROLLERSetAudioVolume(int iVolume)
       SDL_SetAudioStreamGain(g_pCurrentStream, fGain);
     }
   }
+}
+
+//-------------------------------------------------------------------------------------------------
+
+// Mutes or restores every audio output when the wanted state changes
+static void UpdateOutputMute(bool bMuted)
+{
+  if (bMuted == AudioOutputMuted())
+    return;
+  AudioSetOutputMuted(bMuted);
+  AudioApplyOutputMute(g_pCurrentStream); // the CD track played from a file
+  if (g_bUsingRealCD)
+    ROLLERSetAudioVolume(g_iCDVolume);
 }
 
 //-------------------------------------------------------------------------------------------------

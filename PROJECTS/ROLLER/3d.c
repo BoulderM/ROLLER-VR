@@ -646,7 +646,7 @@ static void print_usage(FILE *f, const char *argv0)
   cli_fprintf(f, " --peer IP:PORT         pre-configure a peer for direct connection\n");
   cli_fprintf(f, " --rendezvous HOST[:PORT] rendezvous server (default: rvz.fatal.racing:7778)\n");
   cli_fprintf(f, " --net-slot N           network slot index; use -1 to join as client\n");
-  cli_fprintf(f, " --net-mode MODE        multiplayer transport: legacy or modern (default)\n");
+  cli_fprintf(f, " --net-mode MODE        multiplayer transport: legacy or modern (overrides ROLLER.INI)\n");
   cli_fprintf(f, " --net-local-players N  local players on a modern node: 1 or 2\n");
   cli_fprintf(f, " --no-crash-handler     disable crash dump generation for this run\n");
   cli_fprintf(f, " --snapshot REPLAY      headless replay-capture mode (writes indexed PNGs)\n");
@@ -1021,6 +1021,33 @@ static void frontend_after_championship_lap_records(void)
 static void frontend_run_game_loop(eFrontendState eInitialState);
 
 //-------------------------------------------------------------------------------------------------
+
+/* Reapply saved graphics options after a software session attaches its GPU. */
+void ROLLERApplyGameRenderSettings(GameRenderer *pRenderer)
+{
+  game_render_set_texture_filter(pRenderer, g_iTextureFilter);
+  game_render_set_anisotropy_level(pRenderer, g_iAnisotropyLevel);
+  game_render_set_trilinear(pRenderer, g_bTrilinear);
+  game_render_set_lod_bias(pRenderer, g_fLodBias);
+  game_render_set_render_scale(pRenderer, g_fRenderScale);
+  game_render_set_fog_density(pRenderer, g_fFogDensity);
+  game_render_set_fog_color(pRenderer,
+      ((g_uFogColor >> 16) & 0xFF) / 255.0f,
+      ((g_uFogColor >>  8) & 0xFF) / 255.0f,
+      ( g_uFogColor        & 0xFF) / 255.0f);
+  game_render_set_gamma(pRenderer, g_fGamma);
+  game_render_set_fog_start(pRenderer, g_fFogStart);
+  game_render_set_saturation(pRenderer, g_fSaturation);
+  game_render_set_contrast(pRenderer, g_fContrast);
+  game_render_set_vignette(pRenderer, g_fVigStrength);
+  game_render_set_brightness(pRenderer, g_fBrightness);
+  game_render_set_fov_multiplier(pRenderer, g_fFovMultiplier);
+  game_render_set_emulate_software_track_borders(pRenderer, g_bEmulateSoftwareTrackBorders);
+  game_render_set_antialiasing(pRenderer, g_iAntiAliasing);
+  game_render_set_vsync(pRenderer, g_bVsync);
+  game_render_set_wireframe(pRenderer, g_bWireframe);
+  game_render_set_cull_mode(pRenderer, g_iCullMode);
+}
 
 int main_loop_iteration(void)
 {
@@ -2971,6 +2998,8 @@ int main(int argc, const char **argv, const char **envp)
   int iNetPeerPort = 0;
   int iNetSlotOverride = 0;
   int iNetSlotValue = 0;
+  int iNetModeOverride = 0;
+  int iNetModeOverrideValue = NET_MODE_MODERN;
   char whiplash_root[260] = { 0 };
   char szNetPeer[64] = { 0 };
   char szPlayer1NameOverride[ROLLER_PLAYER_NAME_BYTES] = { 0 };
@@ -3084,11 +3113,15 @@ int main(int argc, const char **argv, const char **envp)
         cli_fprintf(stderr, "ERROR: '--net-mode' needs an argument\n");
         return 1;
       }
-      if (strcmp(argv[i + 1], "legacy") == 0)
+      if (strcmp(argv[i + 1], "legacy") == 0) {
         net_mode = NET_MODE_LEGACY;
-      else if (strcmp(argv[i + 1], "modern") == 0)
+        iNetModeOverride = 1;
+        iNetModeOverrideValue = NET_MODE_LEGACY;
+      } else if (strcmp(argv[i + 1], "modern") == 0) {
         net_mode = NET_MODE_MODERN;
-      else {
+        iNetModeOverride = 1;
+        iNetModeOverrideValue = NET_MODE_MODERN;
+      } else {
         cli_fprintf(stderr,
                     "ERROR: '--net-mode' expects legacy or modern\n");
         return 1;
@@ -3343,30 +3376,6 @@ int main(int argc, const char **argv, const char **envp)
     return 1;
   }
 #endif
-  if (net_mode == NET_MODE_LEGACY) {
-    if (szNetLocalIP)
-      ROLLERCommsSetLocalIP(szNetLocalIP);
-    if (iNetLocalPort)
-      ROLLERCommsSetLocalPort((uint16_t)iNetLocalPort);
-    if (iNetPeerPort)
-      ROLLERCommsSetPeer(szNetPeer, (uint16_t)iNetPeerPort);
-  } else {
-    if (szNetLocalIP) {
-      cli_fprintf(stderr,
-                  "ERROR: '--local-ip' is only available in legacy mode\n");
-      return 1;
-    }
-#if !defined(IS_WASM)
-    if (iNetLocalPort)
-      NetFrontendSetLocalPort((uint16)iNetLocalPort);
-    if (iNetPeerPort &&
-        !NetFrontendSetPeer(szNetPeer, (uint16)iNetPeerPort)) {
-      cli_fprintf(stderr, "ERROR: invalid modern peer address\n");
-      return 1;
-    }
-#endif
-  }
-
   if (szGpuParityBackend) {
     if (g_bSnapshotMode || g_szDirectTrackPath || g_bVRMode) {
       cli_fprintf(stderr, "ERROR: '--gpu-parity' cannot be combined with snapshot, track-path, or vr mode\n");
@@ -3475,8 +3484,6 @@ int main(int argc, const char **argv, const char **envp)
 #endif
   }
 
-  if (net_mode == NET_MODE_LEGACY)
-    ROLLERCommsSetCommandBase(0x686C6361u);       // Initialize legacy communication system
   oldmode = readmode();                         // Save current video mode
   blankpal();
   SVGA_ON = 0;                                  // Disable SVGA mode for initial screen setup
@@ -3540,6 +3547,35 @@ int main(int argc, const char **argv, const char **envp)
   if (strcmp(languagename, "Brazilian") == 0)
     g_bBrazilianMayte = true;
   InputLoadConfig();
+  if (iNetModeOverride)
+    net_mode = iNetModeOverrideValue;
+#if !defined(IS_WASM)
+  /* Retain the CLI port when the debug menu switches transports later. */
+  if (iNetLocalPort)
+    NetFrontendSetLocalPort((uint16)iNetLocalPort);
+#endif
+  if (net_mode == NET_MODE_LEGACY) {
+    ROLLERCommsSetCommandBase(0x686C6361u);     // Initialize legacy communication system
+    if (szNetLocalIP)
+      ROLLERCommsSetLocalIP(szNetLocalIP);
+    if (iNetLocalPort)
+      ROLLERCommsSetLocalPort((uint16_t)iNetLocalPort);
+    if (iNetPeerPort)
+      ROLLERCommsSetPeer(szNetPeer, (uint16_t)iNetPeerPort);
+  } else {
+    if (szNetLocalIP) {
+      cli_fprintf(stderr,
+                  "ERROR: '--local-ip' is only available in legacy mode\n");
+      return 1;
+    }
+#if !defined(IS_WASM)
+    if (iNetPeerPort &&
+        !NetFrontendSetPeer(szNetPeer, (uint16)iNetPeerPort)) {
+      cli_fprintf(stderr, "ERROR: invalid modern peer address\n");
+      return 1;
+    }
+#endif
+  }
 #if defined(ROLLER_VR_BUILD)
   if (g_bVRMode) {
     /* Force whole-track-within-draw-distance in VR, overriding whatever
@@ -4210,26 +4246,7 @@ void play_game_init()
   }
   if (intro)
       game_render_set_force_gpu_load(g_pGameRenderer, true);
-  game_render_set_texture_filter(g_pGameRenderer, g_iTextureFilter);
-  game_render_set_anisotropy_level(g_pGameRenderer, g_iAnisotropyLevel);
-  game_render_set_trilinear(g_pGameRenderer, g_bTrilinear);
-  game_render_set_lod_bias(g_pGameRenderer, g_fLodBias);
-  game_render_set_render_scale(g_pGameRenderer, g_fRenderScale);
-  game_render_set_fog_density(g_pGameRenderer, g_fFogDensity);
-  game_render_set_fog_color(g_pGameRenderer,
-      ((g_uFogColor >> 16) & 0xFF) / 255.0f,
-      ((g_uFogColor >>  8) & 0xFF) / 255.0f,
-      ( g_uFogColor        & 0xFF) / 255.0f);
-  game_render_set_gamma(g_pGameRenderer, g_fGamma);
-  game_render_set_fog_start(g_pGameRenderer, g_fFogStart);
-  game_render_set_saturation(g_pGameRenderer, g_fSaturation);
-  game_render_set_contrast(g_pGameRenderer, g_fContrast);
-  game_render_set_vignette(g_pGameRenderer, g_fVigStrength);
-  game_render_set_brightness(g_pGameRenderer, g_fBrightness);
-  game_render_set_fov_multiplier(g_pGameRenderer, g_fFovMultiplier);
-  game_render_set_emulate_software_track_borders(g_pGameRenderer, g_bEmulateSoftwareTrackBorders);
-  game_render_set_antialiasing(g_pGameRenderer, g_iAntiAliasing);
-  game_render_set_vsync(g_pGameRenderer, g_bVsync);
+  ROLLERApplyGameRenderSettings(g_pGameRenderer);
 
   // Register already-loaded pixel textures with the renderer.
   // These were loaded before the renderer existed, so the NULL-guarded

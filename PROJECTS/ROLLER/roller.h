@@ -59,19 +59,29 @@ extern bool  g_bChaseLookRightDown; /* debug free-look (view.c): RMB currently h
 extern float g_fChaseLookAccumX; /* debug free-look: accumulated raw xrel since last consumed */
 extern float g_fChaseLookAccumY; /* debug free-look: accumulated raw yrel since last consumed */
 extern bool  g_bKeepWindowSize; /* persist window size to ROLLER.INI */
+#if !defined(IS_WASM) && !defined(IS_ANDROID)
+extern bool  g_bFullscreenOnBoot;
+#endif
 extern bool g_bRepeat;
 extern int g_iNumTracks;
 extern int g_iCurrentSong;
 extern SDL_AtomicInt iTicksPending;
 extern bool g_bShiftFrozen;        /* true while SHIFT is held with freeze enabled — blocks all tick steps */
 extern bool g_bShiftFreezeEnabled; /* debug overlay checkbox: enable hold-SHIFT-to-freeze */
+extern bool g_bShiftTextureIds;    /* debug overlay checkbox: holding SHIFT shows the surface texture id labels */
+extern bool g_bMuteWhenMinimized;  /* debug overlay checkbox: silence all audio while the window is minimized */
 extern int  g_iFpsBackground;      /* background FPS cap: 0=off, else the target fps (15/30/60) */
 
 //-------------------------------------------------------------------------------------------------
 
 // GPU device accessors
 SDL_GPUDevice *ROLLERGetGPUDevice(void);
+/* Called at frame boundaries, outside debug_overlay_render. */
+bool ROLLEREnsureGPUDevice(void);
+struct GameRenderer;
+void ROLLERApplyGameRenderSettings(struct GameRenderer *pRenderer);
 SDL_Window *ROLLERGetWindow(void);
+void ToggleFullscreen(void);
 
 extern int g_bVRMode;
 extern int g_iVRMaxFrames;
