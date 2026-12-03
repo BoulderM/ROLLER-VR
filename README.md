@@ -198,7 +198,7 @@ The VR sources are `PROJECTS/ROLLER/vr_*.c`. The rest of the tree is ROLLER.
 
 This is a separate repository, not a GitHub fork. The default branch,
 `roller-vr`, is ROLLER's `master` plus the VR work. Upstream is merged in
-regularly (last sync 2026-10-18, up to upstream commit `d5b1221`). The plan is
+regularly (last sync 2026-12-03, up to upstream commit `4042edc`). The plan is
 to offer the VR work upstream at some point, once its history is tidied up.
 
 Please report VR problems in this repository's
